@@ -8,18 +8,19 @@ describe("diffBtJsonTexts", () => {
   it("renders a diff between two texts", () => {
     const svg = diffBtJsonTexts(jsonOf("a"), jsonOf("b"));
     expect(svg).toContain("<svg");
-    expect(svg).toContain(">OLD<");
-    expect(svg).toContain(">NEW<");
+    expect(svg).toContain(">~<"); // changed behavior type, one changed node
   });
 
   it("treats a null old side as a brand-new file", () => {
     const svg = diffBtJsonTexts(null, jsonOf("a"));
-    expect(svg).toContain("(new file)");
+    expect(svg).toContain(">+<");
+    expect(svg.match(/>−</g)?.length).toBe(1); // legend only
   });
 
   it("treats a null new side as a deleted file", () => {
     const svg = diffBtJsonTexts(jsonOf("a"), null);
-    expect(svg).toContain("(deleted)");
+    expect(svg).toContain(">−<");
+    expect(svg.match(/>\+</g)?.length).toBe(1); // legend only
   });
 
   it("throws TreeTooLargeError when a tree exceeds the node cap", () => {

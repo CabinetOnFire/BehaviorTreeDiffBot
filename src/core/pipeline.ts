@@ -41,7 +41,7 @@ export function diffBtJsonTexts(
     if (count > maxNodes) throw new TreeTooLargeError(count, maxNodes);
   }
 
-  return renderDiffSvg(oldRoot, newRoot, diffTree(oldRoot, newRoot), typeVars);
+  return renderDiffSvg(diffTree(oldRoot, newRoot), typeVars);
 }
 
 export function diffBtJsonFiles(

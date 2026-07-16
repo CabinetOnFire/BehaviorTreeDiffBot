@@ -47,9 +47,15 @@ function truncate(s: string, max: number): string {
   return s.length > max ? s.slice(0, max - 1) + "…" : s;
 }
 
+interface ConfigRow {
+  key: string;
+  value: string;
+  isDefault?: boolean;
+}
+
 interface NodeContent {
   title: string;
-  rows: Array<{ key: string; value: string; isDefault?: boolean }>;
+  rows: ConfigRow[];
 }
 
 function nodeContent(
@@ -67,7 +73,7 @@ function nodeContent(
     case "subplan": {
       const schema = COMPOSITE_SCHEMAS[node.kind] ?? [];
       const src = node as unknown as Record<string, unknown>;
-      const rows: Array<{ key: string; value: string }> = [];
+      const rows: ConfigRow[] = [];
       for (const prop of schema) {
         const raw = src[prop.key];
         if (prop.type === "text" && (raw == null || raw === "")) continue;
@@ -90,9 +96,7 @@ function nodeContent(
     }
 
     case "subtree": {
-      const rows: Array<{ key: string; value: string }> = [
-        { key: "path", value: shortTypePath(resolveBinding(node.behaviorType)) },
-      ];
+      const rows: ConfigRow[] = [{ key: "path", value: shortTypePath(resolveBinding(node.behaviorType)) }];
       if (node.overrideId) rows.push({ key: "id", value: node.overrideId });
       const bindingCount = node.bindings ? Object.keys(node.bindings).length : 0;
       if (bindingCount > 0) rows.push({ key: "overrides", value: String(bindingCount) });
@@ -101,18 +105,145 @@ function nodeContent(
   }
 }
 
+type ZippedRow =
+  | { key: string; status: "same"; value: string }
+  | { key: string; status: "added"; value: string }
+  | { key: string; status: "removed"; value: string }
+  | { key: string; status: "changed"; oldValue: string; newValue: string };
+
+/** Merge old/new content rows by key so changed nodes can show old vs new per field, not just a blunt badge. */
+function zipRows(oldRows: ConfigRow[], newRows: ConfigRow[]): ZippedRow[] {
+  const oldMap = new Map(oldRows.map((r) => [r.key, r.value]));
+  const newMap = new Map(newRows.map((r) => [r.key, r.value]));
+
+  const keys: string[] = [];
+  for (const r of newRows) if (!keys.includes(r.key)) keys.push(r.key);
+  for (const r of oldRows) if (!keys.includes(r.key)) keys.push(r.key);
+
+  return keys.map((key): ZippedRow => {
+    const hasOld = oldMap.has(key);
+    const hasNew = newMap.has(key);
+    if (hasOld && hasNew) {
+      const oldValue = oldMap.get(key)!;
+      const newValue = newMap.get(key)!;
+      return oldValue === newValue
+        ? { key, status: "same", value: newValue }
+        : { key, status: "changed", oldValue, newValue };
+    }
+    if (hasNew) return { key, status: "added", value: newMap.get(key)! };
+    return { key, status: "removed", value: oldMap.get(key)! };
+  });
+}
+
+interface DiffContent {
+  title: string;
+  oldTitle?: string; // present only when the title itself changed
+  rows: ZippedRow[];
+}
+
+/** Content for a "changed" node: zips old vs new rows/title so specific field diffs are visible. */
+function diffContent(
+  d: DiffNode,
+  typeVars: TypeVarsMap | null | undefined,
+  resolveBinding: (v: string) => string,
+): DiffContent {
+  const oldNode = d.counterpart;
+  if (!oldNode || oldNode.kind !== d.node.kind) {
+    // Root-level kind change (the only case a DiffNode can reach us without going through
+    // signature-matched pairing, which never pairs across differing kinds).
+    const newContent = nodeContent(d.node, typeVars, resolveBinding);
+    if (!oldNode) return { title: newContent.title, rows: newContent.rows.map((r) => ({ ...r, status: "same" as const })) };
+    return {
+      title: newContent.title,
+      rows: [{ key: "kind", status: "changed", oldValue: oldNode.kind, newValue: d.node.kind }],
+    };
+  }
+
+  const oldContent = nodeContent(oldNode, typeVars, resolveBinding);
+  const newContent = nodeContent(d.node, typeVars, resolveBinding);
+  return {
+    title: newContent.title,
+    oldTitle: oldContent.title !== newContent.title ? oldContent.title : undefined,
+    rows: zipRows(oldContent.rows, newContent.rows),
+  };
+}
+
+/** Row count a diffContent's rows will occupy once rendered (changed rows are stacked two lines). */
+function diffRowLines(rows: ZippedRow[]): number {
+  return rows.reduce((n, r) => n + (r.status === "changed" ? 2 : 1), 0);
+}
+
+const BASE_W = 220;
+
+/** Box size for a node, given its diff status. Changed nodes may be taller than nodeSize() assumes
+ * because differing field values are stacked two lines (old above, new below). */
+function diffNodeSize(
+  d: DiffNode,
+  typeVars: TypeVarsMap | null | undefined,
+  resolveBinding: (v: string) => string,
+): { width: number; height: number } {
+  if (d.status !== "changed") return nodeSize(d.node, typeVars);
+
+  const content = diffContent(d, typeVars, resolveBinding);
+  const n = diffRowLines(content.rows);
+  const titleExtra = content.oldTitle ? 14 : 0;
+
+  switch (d.node.kind) {
+    case "leaf":
+      return { width: BASE_W, height: (n > 0 ? 34 + n * 18 : 52) + titleExtra };
+    case "decorator":
+      return { width: BASE_W, height: 36 + (n > 0 ? n * 18 + 4 : 0) + titleExtra };
+    case "parallel":
+    case "subplan":
+    case "subtree":
+      return { width: BASE_W, height: Math.max(nodeSize(d.node, typeVars).height, 34 + n * 18) + titleExtra };
+    default:
+      return { width: BASE_W, height: 48 + titleExtra };
+  }
+}
+
+interface SyntheticContext {
+  diffOf: WeakMap<BtNode, DiffNode>;
+}
+
+/** Mirror the DiffNode tree into a real BtNode tree (children ordered per the diff, not the
+ * original tree) so the existing dagre-based buildLayout() can position it without modification. */
+function toSyntheticTree(d: DiffNode, ctx: SyntheticContext): BtNode {
+  const base = d.node;
+  let synthetic: BtNode;
+
+  switch (base.kind) {
+    case "selector":
+    case "sequence":
+    case "parallel":
+    case "subplan":
+      synthetic = { ...base, children: d.children.map((c) => toSyntheticTree(c, ctx)) };
+      break;
+    case "decorator":
+      synthetic = { ...base, child: d.children[0] ? toSyntheticTree(d.children[0], ctx) : undefined };
+      break;
+    case "leaf":
+    case "subtree":
+      synthetic = { ...base };
+      break;
+  }
+
+  ctx.diffOf.set(synthetic, d);
+  return synthetic;
+}
+
 function renderNode(
   n: Node,
   typeVars: TypeVarsMap | null | undefined,
   resolveBinding: (v: string) => string,
-  statusMap: Map<BtNode, DiffStatus>,
+  diffOf: WeakMap<BtNode, DiffNode>,
 ): string {
-  const btNode = n.data._btNode as BtNode;
-  const status = statusMap.get(btNode) ?? "unchanged";
-  const { width, height } = nodeSize(btNode, typeVars);
-  const style = KIND_STYLE[btNode.kind];
-  const { title, rows } = nodeContent(btNode, typeVars, resolveBinding);
-  const icon = KIND_ICON[btNode.kind];
+  const syntheticNode = n.data._btNode as BtNode;
+  const d = diffOf.get(syntheticNode)!;
+  const status = d.status;
+  const { width, height } = diffNodeSize(d, typeVars, resolveBinding);
+  const style = KIND_STYLE[syntheticNode.kind];
+  const icon = KIND_ICON[syntheticNode.kind];
   const s = STATUS_STYLE[status];
 
   let g = `<g transform="translate(${n.position.x},${n.position.y})" opacity="${s.opacity ?? 1}">`;
@@ -120,19 +251,56 @@ function renderNode(
   g += `<rect width="4" height="${height}" fill="${style.border}"/>`;
 
   let ty = 20;
-  if (icon) {
-    g += `<text x="10" y="${ty}" font-size="14" font-weight="700" fill="${style.border}">${icon}</text>`;
-    g += `<text x="26" y="${ty}" font-size="12" font-weight="700" fill="#ccc">${escapeXml(truncate(title, 22))}</text>`;
-  } else {
-    g += `<text x="10" y="${ty}" font-size="12" font-weight="700" fill="${style.border}">${escapeXml(truncate(title, 28))}</text>`;
-  }
-  ty += 18;
 
-  for (const row of rows) {
-    const valColor = row.isDefault ? "#666" : "#e0e0e0";
-    g += `<text x="10" y="${ty}" font-size="10" fill="#aaa">${escapeXml(truncate(row.key, 14))}</text>`;
-    g += `<text x="80" y="${ty}" font-size="10" fill="${valColor}"${row.isDefault ? ' font-style="italic"' : ""}>${escapeXml(truncate(row.value, 22))}</text>`;
+  if (status === "changed") {
+    const content = diffContent(d, typeVars, resolveBinding);
+    const titleText = icon
+      ? `<text x="10" y="${ty}" font-size="14" font-weight="700" fill="${style.border}">${icon}</text><text x="26" y="${ty}" font-size="12" font-weight="700" fill="#ccc">${escapeXml(truncate(content.title, 22))}</text>`
+      : `<text x="10" y="${ty}" font-size="12" font-weight="700" fill="${style.border}">${escapeXml(truncate(content.title, 28))}</text>`;
+    g += titleText;
     ty += 18;
+    if (content.oldTitle) {
+      g += `<text x="10" y="${ty}" font-size="9" fill="#f44336" text-decoration="line-through">${escapeXml(truncate(content.oldTitle, 30))}</text>`;
+      ty += 14;
+    }
+
+    for (const row of content.rows) {
+      if (row.status === "same") {
+        g += `<text x="10" y="${ty}" font-size="10" fill="#aaa">${escapeXml(truncate(row.key, 14))}</text>`;
+        g += `<text x="80" y="${ty}" font-size="10" fill="#e0e0e0">${escapeXml(truncate(row.value, 22))}</text>`;
+        ty += 18;
+      } else if (row.status === "added") {
+        g += `<text x="10" y="${ty}" font-size="10" fill="#aaa">${escapeXml(truncate(row.key, 14))}</text>`;
+        g += `<text x="80" y="${ty}" font-size="10" fill="#4CAF50">+ ${escapeXml(truncate(row.value, 20))}</text>`;
+        ty += 18;
+      } else if (row.status === "removed") {
+        g += `<text x="10" y="${ty}" font-size="10" fill="#aaa">${escapeXml(truncate(row.key, 14))}</text>`;
+        g += `<text x="80" y="${ty}" font-size="10" fill="#f44336" text-decoration="line-through">${escapeXml(truncate(row.value, 20))}</text>`;
+        ty += 18;
+      } else {
+        g += `<text x="10" y="${ty}" font-size="10" fill="#aaa">${escapeXml(truncate(row.key, 14))}</text>`;
+        g += `<text x="80" y="${ty}" font-size="9" fill="#f44336" text-decoration="line-through">${escapeXml(truncate(row.oldValue, 22))}</text>`;
+        ty += 14;
+        g += `<text x="80" y="${ty}" font-size="10" fill="#FFC107">${escapeXml(truncate(row.newValue, 22))}</text>`;
+        ty += 18;
+      }
+    }
+  } else {
+    const { title, rows } = nodeContent(syntheticNode, typeVars, resolveBinding);
+    if (icon) {
+      g += `<text x="10" y="${ty}" font-size="14" font-weight="700" fill="${style.border}">${icon}</text>`;
+      g += `<text x="26" y="${ty}" font-size="12" font-weight="700" fill="#ccc">${escapeXml(truncate(title, 22))}</text>`;
+    } else {
+      g += `<text x="10" y="${ty}" font-size="12" font-weight="700" fill="${style.border}">${escapeXml(truncate(title, 28))}</text>`;
+    }
+    ty += 18;
+
+    for (const row of rows) {
+      const valColor = row.isDefault ? "#666" : "#e0e0e0";
+      g += `<text x="10" y="${ty}" font-size="10" fill="#aaa">${escapeXml(truncate(row.key, 14))}</text>`;
+      g += `<text x="80" y="${ty}" font-size="10" fill="${valColor}"${row.isDefault ? ' font-style="italic"' : ""}>${escapeXml(truncate(row.value, 22))}</text>`;
+      ty += 18;
+    }
   }
 
   if (typeof n.data.childIndex === "number") {
@@ -146,16 +314,23 @@ function renderNode(
   return g;
 }
 
-function renderEdges(nodes: Node[], edges: Edge[], typeVars: TypeVarsMap | null | undefined): string {
+function renderEdges(
+  nodes: Node[],
+  edges: Edge[],
+  typeVars: TypeVarsMap | null | undefined,
+  resolveBinding: (v: string) => string,
+  diffOf: WeakMap<BtNode, DiffNode>,
+): string {
   const byId = new Map(nodes.map((n) => [n.id, n]));
+  const sizeOf = (n: Node) => diffNodeSize(diffOf.get(n.data._btNode as BtNode)!, typeVars, resolveBinding);
   let out = "";
   for (const e of edges) {
     const source = byId.get(e.source);
     const target = byId.get(e.target);
     if (!source || !target) continue;
 
-    const sSize = nodeSize(source.data._btNode as BtNode, typeVars);
-    const tSize = nodeSize(target.data._btNode as BtNode, typeVars);
+    const sSize = sizeOf(source);
+    const tSize = sizeOf(target);
     const sx = source.position.x + sSize.width / 2;
     const sy = source.position.y + sSize.height;
     const tx = target.position.x + tSize.width / 2;
@@ -175,97 +350,66 @@ function renderEdges(nodes: Node[], edges: Edge[], typeVars: TypeVarsMap | null 
   return out;
 }
 
-function boundingBox(nodes: Node[], typeVars: TypeVarsMap | null | undefined): { width: number; height: number } {
+function boundingBox(
+  nodes: Node[],
+  typeVars: TypeVarsMap | null | undefined,
+  resolveBinding: (v: string) => string,
+  diffOf: WeakMap<BtNode, DiffNode>,
+): { width: number; height: number } {
   let maxX = 0;
   let maxY = 0;
   for (const n of nodes) {
-    const { width, height } = nodeSize(n.data._btNode as BtNode, typeVars);
+    const { width, height } = diffNodeSize(diffOf.get(n.data._btNode as BtNode)!, typeVars, resolveBinding);
     maxX = Math.max(maxX, n.position.x + width);
     maxY = Math.max(maxY, n.position.y + height);
   }
   return { width: maxX, height: maxY };
 }
 
-function renderSide(
-  root: BtNode,
-  statusMap: Map<BtNode, DiffStatus>,
-  typeVars: TypeVarsMap | null | undefined,
-  resolveBinding: (v: string) => string,
-  label: string,
-): { svg: string; width: number; height: number } {
-  const { nodes, edges } = buildLayout(root, false, typeVars);
-  const { width, height } = boundingBox(nodes, typeVars);
+const LEGEND_ITEMS: Array<{ badge: string; color: string; label: string }> = [
+  { badge: "+", color: "#4CAF50", label: "added" },
+  { badge: "−", color: "#f44336", label: "removed" },
+  { badge: "~", color: "#FFC107", label: "changed" },
+];
 
-  let body = `<text x="0" y="-10" font-size="13" font-weight="700" fill="#ccc">${escapeXml(label)}</text>`;
-  body += renderEdges(nodes, edges, typeVars);
-  for (const n of nodes) body += renderNode(n, typeVars, resolveBinding, statusMap);
-
-  return { svg: body, width, height };
+function renderLegend(): { svg: string; width: number; height: number } {
+  const ITEM_W = 100;
+  const H = 20;
+  let svg = "";
+  LEGEND_ITEMS.forEach((item, i) => {
+    const x = i * ITEM_W;
+    svg += `<circle cx="${x + 8}" cy="${H / 2}" r="8" fill="${item.color}"/>`;
+    svg += `<text x="${x + 8}" y="${H / 2 + 3}" font-size="10" font-weight="700" text-anchor="middle" fill="#111">${item.badge}</text>`;
+    svg += `<text x="${x + 22}" y="${H / 2 + 4}" font-size="11" fill="#ccc">${escapeXml(item.label)}</text>`;
+  });
+  return { svg, width: LEGEND_ITEMS.length * ITEM_W, height: H };
 }
 
-/** Walk a diff tree, recording each side's status by node identity. */
-function buildStatusMaps(diff: DiffNode): {
-  oldStatus: Map<BtNode, DiffStatus>;
-  newStatus: Map<BtNode, DiffStatus>;
-} {
-  const oldStatus = new Map<BtNode, DiffStatus>();
-  const newStatus = new Map<BtNode, DiffStatus>();
-
-  function walk(d: DiffNode): void {
-    if (d.status === "removed") {
-      oldStatus.set(d.node, "removed");
-    } else {
-      newStatus.set(d.node, d.status);
-      if (d.counterpart) oldStatus.set(d.counterpart, d.status);
-    }
-    for (const c of d.children) walk(c);
-  }
-
-  walk(diff);
-  return { oldStatus, newStatus };
-}
-
-const EMPTY_SIDE_W = 220;
-const EMPTY_SIDE_H = 52;
-
-/** Placeholder panel for a side with no file (whole file added/deleted). */
-function renderEmptySide(label: string, note: string): { svg: string; width: number; height: number } {
-  let svg = `<text x="0" y="-10" font-size="13" font-weight="700" fill="#ccc">${escapeXml(label)}</text>`;
-  svg += `<rect width="${EMPTY_SIDE_W}" height="${EMPTY_SIDE_H}" rx="4" fill="none" stroke="#444" stroke-width="1" stroke-dasharray="4 3"/>`;
-  svg += `<text x="${EMPTY_SIDE_W / 2}" y="${EMPTY_SIDE_H / 2 + 4}" font-size="11" fill="#777" text-anchor="middle">${escapeXml(note)}</text>`;
-  return { svg, width: EMPTY_SIDE_W, height: EMPTY_SIDE_H };
-}
-
-/** Side-by-side old/new SVG. Either root is null when the file didn't exist on that side (add or removin shit) */
-export function renderDiffSvg(
-  oldRoot: BtNode | null,
-  newRoot: BtNode | null,
-  diff: DiffNode,
-  typeVars?: TypeVarsMap | null,
-): string {
-  const { oldStatus, newStatus } = buildStatusMaps(diff);
+/** Single unified tree: one node per DiffNode, add/remove/changed annotated inline. */
+export function renderDiffSvg(diff: DiffNode, typeVars?: TypeVarsMap | null): string {
   const resolveBinding = (v: string) => v;
+  const diffOf = new WeakMap<BtNode, DiffNode>();
+  const syntheticRoot = toSyntheticTree(diff, { diffOf });
+
+  const sizeFn = (btNode: BtNode, tv?: TypeVarsMap | null) => diffNodeSize(diffOf.get(btNode)!, tv, resolveBinding);
+  const { nodes, edges } = buildLayout(syntheticRoot, false, typeVars, sizeFn);
+  const { width: treeWidth, height: treeHeight } = boundingBox(nodes, typeVars, resolveBinding, diffOf);
 
   const PAD = 20;
-  const GAP = 60;
-  const TITLE_H = 24;
+  const LEGEND_H = 24;
 
-  const oldSide = oldRoot
-    ? renderSide(oldRoot, oldStatus, typeVars, resolveBinding, "OLD")
-    : renderEmptySide("OLD", "(new file)");
-  const newSide = newRoot
-    ? renderSide(newRoot, newStatus, typeVars, resolveBinding, "NEW")
-    : renderEmptySide("NEW", "(deleted)");
+  const legend = renderLegend();
 
-  const totalWidth = PAD * 2 + oldSide.width + GAP + newSide.width;
-  const totalHeight = PAD * 2 + TITLE_H + Math.max(oldSide.height, newSide.height);
+  const totalWidth = PAD * 2 + Math.max(treeWidth, legend.width);
+  const totalHeight = PAD * 2 + LEGEND_H + treeHeight;
 
-
-  ///svg it up lets go
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${totalHeight}" viewBox="0 0 ${totalWidth} ${totalHeight}" font-family="Segoe UI, Helvetica, Arial, sans-serif">`;
   svg += `<rect width="${totalWidth}" height="${totalHeight}" fill="#1e1e1e"/>`;
-  svg += `<g transform="translate(${PAD},${PAD + TITLE_H})">${oldSide.svg}</g>`;
-  svg += `<g transform="translate(${PAD + oldSide.width + GAP},${PAD + TITLE_H})">${newSide.svg}</g>`;
+  svg += `<g transform="translate(${PAD},${PAD})">${legend.svg}</g>`;
+  svg += `<g transform="translate(${PAD},${PAD + LEGEND_H})">`;
+  svg += renderEdges(nodes, edges, typeVars, resolveBinding, diffOf);
+  for (const n of nodes) svg += renderNode(n, typeVars, resolveBinding, diffOf);
+  svg += "</g>";
   svg += "</svg>";
   return svg;
 }

@@ -19,7 +19,7 @@ function main(): void {
   const diff = diffTree(oldRoot, newRoot);
 
   if (outPath) {
-    fs.writeFileSync(outPath, renderDiffSvg(oldRoot, newRoot, diff));
+    fs.writeFileSync(outPath, renderDiffSvg(diff));
     console.error(`wrote ${outPath}`);
   } else {
     console.log(JSON.stringify(diff, null, 2));

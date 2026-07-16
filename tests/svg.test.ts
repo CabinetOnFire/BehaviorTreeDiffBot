@@ -7,16 +7,17 @@ function leaf(behaviorType: string, vars: Record<string, string | string[]> = {}
 }
 
 function render(oldRoot: BtNode, newRoot: BtNode): string {
-  return renderDiffSvg(oldRoot, newRoot, diffTree(oldRoot, newRoot));
+  return renderDiffSvg(diffTree(oldRoot, newRoot));
 }
 
 describe("renderDiffSvg — structure", () => {
-  it("emits one well-formed <svg> with both side labels", () => {
+  it("emits one well-formed <svg> containing a single tree plus a legend", () => {
     const svg = render(leaf("a"), leaf("a"));
     expect(svg.match(/<svg /g)).toHaveLength(1);
     expect(svg.trim().endsWith("</svg>")).toBe(true);
-    expect(svg).toContain(">OLD<");
-    expect(svg).toContain(">NEW<");
+    expect(svg).toContain("added");
+    expect(svg).toContain("removed");
+    expect(svg).toContain("changed");
   });
 
   it("balances every opened <g> with a closing tag", () => {
@@ -56,11 +57,34 @@ describe("renderDiffSvg — status colors", () => {
     expect(svg).toContain(">~<");
   });
 
-  it("leaves an unchanged node with its plain kind border and no badge", () => {
+  it("leaves an unchanged node with its plain kind border and no badge (legend badges aside)", () => {
     const svg = render(leaf("a"), leaf("a"));
-    expect(svg).not.toContain(">~<");
-    expect(svg).not.toContain(">+<");
-    expect(svg).not.toContain(">−<");
+    // The legend always shows all three glyphs once; an unchanged node must not add any more.
+    expect(svg.match(/>~</g)?.length).toBe(1);
+    expect(svg.match(/>\+</g)?.length).toBe(1);
+    expect(svg.match(/>−</g)?.length).toBe(1);
+  });
+});
+
+describe("renderDiffSvg — changed-field values", () => {
+  it("stacks the old value (struck-through) above the new value for a changed var", () => {
+    const svg = render(leaf("a", { range: "1" }), leaf("a", { range: "2" }));
+    expect(svg).toContain('text-decoration="line-through"');
+    expect(svg).toMatch(/>1</);
+    expect(svg).toMatch(/>2</);
+  });
+
+  it("shows an added var as a green '+' row and a removed var as a struck-through row", () => {
+    const svg = render(leaf("a", { onlyOld: "x" }), leaf("a", { onlyNew: "y" }));
+    expect(svg).toContain("+ y");
+    expect(svg).toMatch(/fill="#f44336" text-decoration="line-through">x</);
+  });
+
+  it("shows the old title struck-through when the behavior type itself changed", () => {
+    const svg = render(leaf("/datum/bt_node/ai_behavior/old_one"), leaf("/datum/bt_node/ai_behavior/new_one"));
+    expect(svg).toContain("old_one");
+    expect(svg).toContain("new_one");
+    expect(svg).toContain('text-decoration="line-through"');
   });
 });
 
@@ -76,23 +100,23 @@ describe("renderDiffSvg — escaping", () => {
 });
 
 describe("renderDiffSvg — whole file added/deleted", () => {
-  it("renders a placeholder OLD panel and an all-green NEW tree for a brand-new file", () => {
+  it("renders the full tree, every node green, for a brand-new file", () => {
     const newRoot: BtNode = { kind: "sequence", children: [leaf("a"), leaf("b")] };
-    const svg = renderDiffSvg(null, newRoot, diffTree(null, newRoot));
+    const svg = renderDiffSvg(diffTree(null, newRoot));
 
     expect(svg.match(/<svg /g)).toHaveLength(1);
-    expect(svg).toContain("(new file)");
     expect(svg.match(/stroke="#4CAF50" stroke-width="2"/g)?.length).toBe(3); // sequence + both leaves, all added
-    expect(svg).not.toContain("(deleted)");
+    expect(svg.match(/>\+</g)?.length).toBe(4); // 3 node badges + 1 in the legend
+    expect(svg.match(/>−</g)?.length).toBe(1); // legend only, no removed nodes
   });
 
-  it("renders a placeholder NEW panel and an all-red OLD tree for a deleted file", () => {
+  it("renders the full tree, every node red-dashed, for a deleted file", () => {
     const oldRoot: BtNode = { kind: "sequence", children: [leaf("a")] };
-    const svg = renderDiffSvg(oldRoot, null, diffTree(oldRoot, null));
+    const svg = renderDiffSvg(diffTree(oldRoot, null));
 
-    expect(svg).toContain("(deleted)");
-    expect(svg).toMatch(/stroke="#f44336" stroke-width="2" stroke-dasharray="4 3"/);
-    expect(svg).not.toContain("(new file)");
+    expect(svg.match(/stroke="#f44336" stroke-width="2" stroke-dasharray="4 3"/g)?.length).toBe(2); // sequence + leaf
+    expect(svg.match(/>−</g)?.length).toBe(3); // 2 node badges + 1 in the legend
+    expect(svg.match(/>\+</g)?.length).toBe(1); // legend only, no added nodes
   });
 });
 
