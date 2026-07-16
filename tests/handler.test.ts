@@ -1,9 +1,9 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { handlePullRequest } from "../src/app/handler";
+import { handlePullRequest, MAX_FILES } from "../src/app/handler";
 import { SvgStore } from "../src/app/storage";
-import type { ChangedFile, CheckConclusion, GithubClient } from "../src/app/github";
+import type { ChangedFile, CheckConclusion, CheckImage, GithubClient } from "../src/app/github";
 
 function leafJson(behaviorType: string): string {
   return JSON.stringify({ type: "leaf", behavior: behaviorType, vars: {} });
@@ -13,7 +13,7 @@ class FakeGithubClient implements GithubClient {
   files: ChangedFile[] = [];
   content = new Map<string, string>();
   checkRuns: Array<{ title: string; summary: string }> = [];
-  updates: Array<{ conclusion: CheckConclusion; title: string; summary: string }> = [];
+  updates: Array<{ conclusion: CheckConclusion; title: string; summary: string; images?: CheckImage[] }> = [];
   private nextId = 1;
 
   private key(path_: string, ref: string): string {
@@ -44,8 +44,9 @@ class FakeGithubClient implements GithubClient {
     conclusion: CheckConclusion,
     title: string,
     summary: string,
+    images?: CheckImage[],
   ): Promise<void> {
-    this.updates.push({ conclusion, title, summary });
+    this.updates.push({ conclusion, title, summary, images });
   }
 }
 
@@ -91,7 +92,9 @@ describe("handlePullRequest", () => {
     expect(client.updates).toHaveLength(1);
     expect(client.updates[0].conclusion).toBe("success");
     expect(client.updates[0].summary).toContain("combat.bt.json");
-    expect(client.updates[0].summary).toMatch(/https:\/\/bot\.example\/i\/[0-9a-f]{40}\.svg/);
+    expect(client.updates[0].images).toHaveLength(1);
+    expect(client.updates[0].images![0].alt).toBe("code/ai/combat.bt.json");
+    expect(client.updates[0].images![0].imageUrl).toMatch(/https:\/\/bot\.example\/i\/[0-9a-f]{40}\.svg/);
   });
 
   it("only fetches the new side for an added file", async () => {
@@ -134,6 +137,7 @@ describe("handlePullRequest", () => {
     expect(client.updates[0].conclusion).toBe("neutral");
     expect(client.updates[0].summary).toContain("broken.bt.json");
     expect(client.updates[0].summary).toContain("failed to render");
+    expect(client.updates[0].images).toHaveLength(0);
   });
 
   it("reports a tree exceeding the node cap as a skip, not a failure", async () => {
@@ -151,6 +155,7 @@ describe("handlePullRequest", () => {
 
     expect(client.updates[0].conclusion).toBe("success");
     expect(client.updates[0].summary).toContain("tree too large to render");
+    expect(client.updates[0].images).toHaveLength(0);
   });
 
   it("renders a tree comfortably under the node cap without incident", async () => {
@@ -181,7 +186,8 @@ describe("handlePullRequest", () => {
 
   it("caps the number of rendered files and notes how many were skipped", async () => {
     const client = new FakeGithubClient();
-    client.files = Array.from({ length: 18 }, (_, i) => ({
+    const total = MAX_FILES + 3;
+    client.files = Array.from({ length: total }, (_, i) => ({
       path: `tree-${i}.bt.json`,
       status: "modified" as const,
     }));
@@ -194,7 +200,7 @@ describe("handlePullRequest", () => {
 
     await handlePullRequest(client, store, opts);
 
-    expect(spy).toHaveBeenCalledTimes(15 * 2);
+    expect(spy).toHaveBeenCalledTimes(MAX_FILES * 2);
     expect(client.updates[0].summary).toContain("3 more changed tree(s) not shown");
   });
 });

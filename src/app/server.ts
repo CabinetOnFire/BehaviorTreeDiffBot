@@ -1,8 +1,15 @@
 import express from "express";
 import { App, createNodeMiddleware } from "@octokit/app";
+import { Octokit } from "@octokit/core";
+import { restEndpointMethods } from "@octokit/plugin-rest-endpoint-methods";
+import { paginateRest } from "@octokit/plugin-paginate-rest";
 import { OctokitGithubClient } from "./github";
 import { SvgStore } from "./storage";
 import { handlePullRequest } from "./handler";
+
+// @octokit/app's default Octokit only has .request()/.graphql() — rest.* and paginate()
+// come from these plugins, which OctokitGithubClient depends on.
+const AppOctokit = Octokit.plugin(restEndpointMethods, paginateRest);
 
 const appId = process.env.GITHUB_APP_ID;
 const privateKey = process.env.GITHUB_APP_PRIVATE_KEY;
@@ -26,6 +33,7 @@ const githubApp = new App({
   privateKey,
   webhooks: { secret: webhookSecret },
   oauth: { clientId, clientSecret },
+  Octokit: AppOctokit,
 });
 const store = new SvgStore(svgStoreDir);
 
@@ -50,7 +58,7 @@ githubApp.webhooks.onError((err) => {
 });
 
 // createNodeMiddleware routes webhooks to `${pathPrefix}/webhooks` and OAuth to
-// `${pathPrefix}/oauth/*`, intercepting everything else under pathPrefix with a 404 —
+// `${pathPrefix}/oauth/*`
 // so this must stay a distinct namespace, not overlap with /healthz or /i/*.
 // Configure the App's webhook URL on GitHub as PUBLIC_BASE_URL + /api/github/webhooks.
 const server = express();

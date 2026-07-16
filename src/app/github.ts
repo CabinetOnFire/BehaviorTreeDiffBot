@@ -5,6 +5,12 @@ export interface ChangedFile {
 
 export type CheckConclusion = "success" | "neutral" | "failure";
 
+export interface CheckImage {
+  alt: string;
+  imageUrl: string;
+  caption?: string;
+}
+
 export interface GithubClient {
   listChangedBtJsonFiles(owner: string, repo: string, prNumber: number): Promise<ChangedFile[]>;
   fetchFileAtRef(owner: string, repo: string, filePath: string, ref: string): Promise<string | null>;
@@ -16,6 +22,7 @@ export interface GithubClient {
     conclusion: CheckConclusion,
     title: string,
     summary: string,
+    images?: CheckImage[],
   ): Promise<void>;
 }
 
@@ -48,13 +55,17 @@ interface OctokitLike {
         check_run_id: number;
         status: "completed";
         conclusion: CheckConclusion;
-        output: { title: string; summary: string };
+        output: {
+          title: string;
+          summary: string;
+          images?: Array<{ alt: string; image_url: string; caption?: string }>;
+        };
       }): Promise<unknown>;
     };
   };
 }
 
-/** Real certified OG GithubClient with an Octokit instance. */
+/** Real GithubClient backed by an installation-authenticated Octokit instance. */
 export class OctokitGithubClient implements GithubClient {
   constructor(private readonly octokit: OctokitLike) {}
 
@@ -101,6 +112,7 @@ export class OctokitGithubClient implements GithubClient {
     conclusion: CheckConclusion,
     title: string,
     summary: string,
+    images?: CheckImage[],
   ): Promise<void> {
     await this.octokit.rest.checks.update({
       owner,
@@ -108,7 +120,11 @@ export class OctokitGithubClient implements GithubClient {
       check_run_id: checkRunId,
       status: "completed",
       conclusion,
-      output: { title, summary },
+      output: {
+        title,
+        summary,
+        images: images?.map((i) => ({ alt: i.alt, image_url: i.imageUrl, caption: i.caption })),
+      },
     });
   }
 }
