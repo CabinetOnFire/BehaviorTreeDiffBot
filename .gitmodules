@@ -1,0 +1,3 @@
+[submodule "vendor/BehaviorTreeG"]
+	path = vendor/BehaviorTreeG
+	url = https://github.com/CabinetOnFire/BehaviorTreeG

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+svg-store/
+*.log
+.env
+
+# Rendered output — regenerable from the .bt.json fixtures, not worth tracking.
+*.svg
+
+.DS_Store
+Thumbs.db
